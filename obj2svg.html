@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>OBJ UV Map to SVG Template</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      background: #181c22;
+      color: #e6edf3;
+      max-width: 900px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      align-items: center;
+      background: #222730;
+      padding: 1rem;
+      border-radius: 8px;
+      margin-bottom: 1rem;
+    }
+    label { font-size: 0.9rem; display: flex; align-items: center; gap: 0.4rem; }
+    input[type="number"] { width: 75px; padding: 4px; }
+    button {
+      background: #2ea043;
+      color: #fff;
+      border: none;
+      padding: 0.5rem 1rem;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button:disabled { background: #484f58; cursor: not-allowed; }
+    #preview {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 1rem;
+      text-align: center;
+    }
+    #preview svg {
+      max-width: 100%;
+      height: auto;
+      background-image:
+        linear-gradient(45deg, #1b2028 25%, transparent 25%),
+        linear-gradient(-45deg, #1b2028 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #1b2028 75%),
+        linear-gradient(-45deg, transparent 75%, #1b2028 75%);
+      background-size: 20px 20px;
+      background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+    }
+    #status { font-size: 0.9rem; color: #8b949e; margin-bottom: 0.75rem; }
+  </style>
+</head>
+<body>
+  <h2>OBJ UV Map → SVG Template</h2>
+
+  <div class="controls">
+    <input type="file" id="objFile" accept=".obj,.txt" />
+    <label>Size: <input type="number" id="svgSize" value="1024" min="64" max="8192" step="64" /> px</label>
+    <label>Stroke: <input type="color" id="strokeColor" value="#00e5ff" /></label>
+    <label>Fill: <input type="color" id="fillColor" value="#00e5ff" /></label>
+    <label>Fill Opacity: <input type="number" id="fillOpacity" value="0.08" min="0" max="1" step="0.02" /></label>
+    <label><input type="checkbox" id="showVertices" /> Show Vertices</label>
+    <button id="downloadBtn" disabled>Download SVG</button>
+  </div>
+
+  <div id="status">Select an .obj file to extract its UV layout.</div>
+  <div id="preview"></div>
+
+  <script>
+    let currentObjText = "";
+    let currentBaseName = "uv-map";
+    let currentSvgText = "";
+
+    const objFileInput = document.getElementById("objFile");
+    const downloadBtn = document.getElementById("downloadBtn");
+    const statusEl = document.getElementById("status");
+    const previewEl = document.getElementById("preview");
+
+    function objToUvSvg(objText, {
+      width = 1024,
+      height = 1024,
+      stroke = "#00e5ff",
+      strokeWidth = 1,
+      fill = "#00e5ff",
+      fillOpacity = 0.08,
+      showVertices = false
+    } = {}) {
+      const uvs = [];
+      const groups = new Map();
+      let currentGroup = "default";
+      groups.set(currentGroup, []);
+
+      const lines = objText.split(/\r?\n/);
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+
+        const parts = line.split(/\s+/);
+        const keyword = parts[0];
+
+        if (keyword === "vt" && parts.length >= 3) {
+          const u = parseFloat(parts[1]);
+          const v = parseFloat(parts[2]);
+          uvs.push([u, v]);
+        } else if ((keyword === "g" || keyword === "o" || keyword === "usemtl") && parts[1]) {
+          currentGroup = parts.slice(1).join("_").replace(/[^a-zA-Z0-9_-]/g, "_");
+          if (!groups.has(currentGroup)) groups.set(currentGroup, []);
+        } else if (keyword === "f" && parts.length >= 4) {
+          const faceUvIndices = [];
+          for (let i = 1; i < parts.length; i++) {
+            // Face tokens look like: v, v/vt, v//vn, or v/vt/vn
+            const indices = parts[i].split("/");
+            if (indices[1]) {
+              const rawIdx = parseInt(indices[1], 10);
+              const zeroBased = rawIdx < 0 ? uvs.length + rawIdx : rawIdx - 1;
+              if (zeroBased >= 0 && zeroBased < uvs.length) {
+                faceUvIndices.push(zeroBased);
+              }
+            }
+          }
+          if (faceUvIndices.length >= 3) {
+            groups.get(currentGroup).push(faceUvIndices);
+          }
+        }
+      }
+
+      const toSvgXY = ([u, v]) => [
+        +(u * width).toFixed(2),
+        +((1 - v) * height).toFixed(2)
+      ];
+
+      let faceCount = 0;
+      const groupMarkup = [];
+
+      for (const [groupName, faces] of groups.entries()) {
+        if (faces.length === 0) continue;
+        faceCount += faces.length;
+
+        const polys = faces.map((face) => {
+          const pts = face
+            .map((idx) => toSvgXY(uvs[idx]).join(","))
+            .join(" ");
+          return `    <polygon points="${pts}" />`;
+        });
+
+        groupMarkup.push(
+          `  <g id="uv-${groupName}" fill="${fill}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linejoin="round">\n` +
+          polys.join("\n") +
+          `\n  </g>`
+        );
+      }
+
+      let vertexMarkup = "";
+      if (showVertices && uvs.length > 0) {
+        const dots = uvs.map((uv, idx) => {
+          const [x, y] = toSvgXY(uv);
+          return `    <circle cx="${x}" cy="${y}" r="2.5" data-vt="${idx + 1}" />`;
+        });
+        vertexMarkup =
+          `\n  <g id="uv-vertices" fill="#ff5555">\n` +
+          dots.join("\n") +
+          `\n  </g>`;
+      }
+
+      const svg =
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">
+  <!-- UV Reference Layer: delete or hide this group before exporting final skin -->
+  <rect x="0" y="0" width="${width}" height="${height}" fill="none" stroke="#666666" stroke-width="2" stroke-dasharray="8 6" />
+${groupMarkup.join("\n")}${vertexMarkup}
+</svg>`;
+
+      return { svg, uvCount: uvs.length, faceCount };
+    }
+
+    function regenerate() {
+      if (!currentObjText) return;
+      const size = parseInt(document.getElementById("svgSize").value, 10) || 1024;
+      const stroke = document.getElementById("strokeColor").value;
+      const fill = document.getElementById("fillColor").value;
+      const fillOpacity = parseFloat(document.getElementById("fillOpacity").value) || 0;
+      const showVertices = document.getElementById("showVertices").checked;
+
+      const { svg, uvCount, faceCount } = objToUvSvg(currentObjText, {
+        width: size,
+        height: size,
+        stroke,
+        fill,
+        fillOpacity,
+        showVertices
+      });
+
+      currentSvgText = svg;
+      previewEl.innerHTML = svg;
+      downloadBtn.disabled = faceCount === 0;
+      statusEl.textContent = faceCount > 0
+        ? `Extracted ${uvCount} UV vertices across ${faceCount} mapped faces.`
+        : `Warning: This .obj file contains ${uvCount} vt entries and 0 UV-mapped faces.`;
+    }
+
+    objFileInput.addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      currentBaseName = file.name.replace(/\.[^.]+$/, "") + "-uv";
+      currentObjText = await file.text();
+      regenerate();
+    });
+
+    ["svgSize", "strokeColor", "fillColor", "fillOpacity", "showVertices"].forEach((id) => {
+      document.getElementById(id).addEventListener("input", regenerate);
+    });
+
+    downloadBtn.addEventListener("click", () => {
+      if (!currentSvgText) return;
+      const blob = new Blob([currentSvgText], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${currentBaseName}.svg`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    });
+  </script>
+</body>
+</html>

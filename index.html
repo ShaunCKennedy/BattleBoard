@@ -1,0 +1,894 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Tactical Space Viewer</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #020205; /* Fallback deep-space color while sky.jpg loads */
+        }
+        canvas {
+            display: block;
+        }
+    </style>
+    <!-- Import Map to load Three.js and OrbitControls cleanly from a CDN -->
+    <script src="spreadsheet.js"></script>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+    <script>
+        var camera;
+        var renderer;
+        var controls;
+        var viewEffect = null;
+        
+    function pasteXYZ(e) {
+        const text = (e.clipboardData || window.clipboardData)?.getData("text") ?? "";
+        let parts = text.trim().split(/[\t,]+/).map(s => s.trim());
+        
+        if( parts.length == 2 ) {
+            parts = [parts[0], 0, parts[1]];
+        }
+
+        if (parts.length == 1 ) return;
+        parts[0] = Number(parts[0]);
+        parts[1] = Number(parts[1]);
+        parts[2] = Number(parts[2]);
+        if( Number.isNaN(parts[0]) ) parts[0] = 0;
+        if( Number.isNaN(parts[1]) ) parts[1] = 0;
+        if( Number.isNaN(parts[2]) ) parts[2] = 0;
+        console.log(parts);
+
+        camera.position.x = parts[0];
+        camera.position.y = parts[1] + 10;
+        camera.position.z = parts[2];
+        camera.lookAt(parts[0],parts[1],parts[2]);
+        controls.target.set(parts[0],parts[1],parts[2]);
+        controls.update();
+        e.preventDefault();
+    }
+</script>
+
+    <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+    import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+    import { StereoEffect } from 'three/addons/effects/StereoEffect.js';
+    import { AnaglyphEffect } from 'three/addons/effects/AnaglyphEffect.js';
+    import { PeppersGhostEffect } from 'three/addons/effects/PeppersGhostEffect.js';
+
+    // Maintenence Functions
+    
+	function updateBoard() {console.log("Updating Board");
+		clearGameLayer();
+		let rowAt = 0;
+		let colAt = 0;
+
+		while (rowAt < masterSheet.table.rows.length) {
+			const row = masterSheet.table.rows[rowAt].c || [];
+			while (colAt < row.length) {
+    			try {console.log("Enter Try");
+    				const cellVal = row[colAt]?.v;console.log(colAt+","+rowAt+":"+row[colAt]?.v);
+    				if (typeof cellVal === "string") {
+    					const trimmed = cellVal.trim();
+    					if (trimmed.at(0) === "{" && trimmed.at(-1) === "}") {
+    							addObjToBoard(JSON.parse(trimmed));
+    					}
+    				}console.log("Finish Try");
+    			} catch (e) {}
+				colAt++;console.log("colAt++: "+colAt);
+			}
+			colAt = 0;
+			rowAt++;console.log("rowAt++:"+rowAt);
+		}
+	}
+	
+	function disposeObject(root, disposedMaterials = new Set()) {
+		root.traverse((obj) => {
+			if (obj.geometry && !obj.geometry.userData?.cached) {
+				obj.geometry.dispose();
+			}
+
+			const materials = Array.isArray(obj.material)
+				? obj.material
+				: obj.material
+					? [obj.material]
+					: [];
+
+			for (const mat of materials) {
+				if (mat && !mat.userData?.cached && !disposedMaterials.has(mat)) {
+					disposedMaterials.add(mat);
+                    if (mat.map && !mat.map.userData?.cached) {
+            			mat.map.dispose();
+            		}
+		            mat.dispose();
+				}
+			}
+		});
+	}
+	
+    function clearGameLayer() {
+        // Walk backwards or drain children until empty
+        while (gameGroup.children.length > 0) {
+            const child = gameGroup.children[0];
+            gameGroup.remove(child);
+            disposeObject(child); // Free GPU memory for non-cached geometries/materials
+        }
+    }
+
+	async function addObjToBoard( thing ) {
+	    if( thing.obj === "string" && thing.sequence && thing.thickness && thing.color ) addStringToBoard( thing );
+	    else if( thing.obj === "density" && thing.pos && thing.scale && thing.density && thing.color ) addDensityToBoard( thing );
+	    else if( thing.obj === "missile" && thing.pos ) await addMissileToBoard( thing );
+	    else if( thing.obj === "ball" && thing.pos ) await addBallToBoard( thing );
+	    else if( thing.obj && thing.pos ) await addToBoard( thing );
+	    else if( thing.pos ) await addCraftToBoard( thing );
+	}
+
+	function forwardAxisToVector(forwardSpec) {
+		const raw = typeof forwardSpec === "string" ? forwardSpec.trim().toLowerCase().split(" ")[0] : "x";
+		switch (raw || "x") {
+			case "x":
+			case "+x":
+				return new THREE.Vector3(1, 0, 0);
+			case "-x":
+				return new THREE.Vector3(-1, 0, 0);
+			case "y":
+			case "+y":
+				return new THREE.Vector3(0, 1, 0);
+			case "-y":
+				return new THREE.Vector3(0, -1, 0);
+			case "z":
+			case "+z":
+				return new THREE.Vector3(0, 0, 1);
+			case "-z":
+				return new THREE.Vector3(0, 0, -1);
+			default:
+				return new THREE.Vector3(1, 0, 0);
+		}
+	}
+
+	/**
+	 * Returns a single THREE.Vector3 from a "forward cockpit" string (default "x y"):
+	 *	 v.x = point (forward) axis code	(±1 = X, ±2 = Y, ±3 = Z)
+	 *	 v.y = cockpit (up) axis code		(±1 = X, ±2 = Y, ±3 = Z)
+	 *	 v.z = 0 (reserved)
+	 */
+	 
+	function upFrom( des ) {
+	    const normalTo = {
+	        "x": "y",
+	        "-x": "-y",
+	        "y": "z",
+	        "-y": "-z",
+	        "z": "x",
+	        "-z": "-x"
+	    };
+	    if( des ) {
+	        if( des.split(" ").length < 2 ) {
+	            return normalTo[ des.replaceAll("+","")];
+	        }
+	        if( des.split(" ")[0].at(-1).toLowerCase() == des.split(" ")[1].at(-1).toLowerCase() ) {
+	            return normalTo[ des.split(" ")[0].replaceAll("+","") ];
+	        }
+	        return des.split(" ")[1].replaceAll("+","").toLowerCase();
+	    }
+	    return "y";
+	}
+
+	async function addCraftToBoard(thing) {
+		const scale = Number(thing.scale) > 0 ? Number(thing.scale) : 1;
+		const forwardDir = forwardAxisToVector(thing.forwardUp);
+		const topDir = upFrom(thing.forwardUp);
+
+		// Base cone: tip is at +Y (height/2), base is centered at -Y (-height/2)
+		const radius = 0.25 * scale;
+		const height = 1.0 * scale;
+		const geometry = []; 
+		geometry[0] = new THREE.ConeGeometry(radius, height, 12);
+		geometry[1] = new THREE.SphereGeometry(radius/3, 12, 10);
+		switch( topDir ){
+		    case "-x":
+		        geometry[1].translate( -scale/10, 0, 0); break;
+		    case "y":
+		        geometry[1].translate( 0, scale/10, 0); break;
+		    case "-y":
+		        geometry[1].translate( 0, -scale/10, 0); break;
+		    case "z":
+		        geometry[1].translate( 0, 0, scale/10); break;
+		    case "-z":
+		        geometry[1].translate( 0, 0, -scale/10); break;
+		    case "x":
+		    default:
+		        geometry[1].translate( scale/10, 0, 0); break;
+		}
+
+		// Align cone's +Y tip with the requested forward direction
+		const upAxis = new THREE.Vector3(0, 1, 0);
+		const alignQuat = new THREE.Quaternion().setFromUnitVectors(upAxis, forwardDir.normalize());
+		geometry[0].applyQuaternion(alignQuat);
+		if( thing.quaternion && thing.quaternion.length == 4 ) {
+			const rotateQuat = new THREE.Quaternion( thing.quaternion[1], thing.quaternion[2], thing.quaternion[3], thing.quaternion[0] ).normalize();
+			geometry[0].applyQuaternion(rotateQuat);
+			geometry[1].applyQuaternion(rotateQuat);
+		}
+
+        const svgText = thing.texture ? await fetchSheetText(spreadsheetID(thing.texture)) : null;
+        const raster = svgText ? await svgToRaster(svgText, { width: 512, height: 512 }) : null;
+        const material = getTextureMaterial(raster);
+
+		const combined = geometry.map((g) => (g.index ? g.toNonIndexed() : g));
+		const craft = mergeGeometries( combined );
+		const craftMesh = new THREE.Mesh(craft, material);
+
+		if (Array.isArray(thing.pos)) {
+			const [x = 0, yOrZ = 0, z = null] = thing.pos;
+			if (z === null || z === undefined) {
+				craftMesh.position.set(Number(x), 0, Number(yOrZ));
+			} else {
+				craftMesh.position.set(Number(x), Number(yOrZ), Number(z));
+			}
+		}
+
+		gameGroup.add(craftMesh);
+		if( thing.tag ) {
+			const [x = 0, yOrZ = 0, z = null] = thing.pos;
+		    const tag = createTag( thing.tag, {worldHeight: scale * 2} );
+			if (z === null) {
+				tag.position.set(x, scale, yOrZ);
+			} else {
+				tag.position.set(x, yOrZ + scale, z);
+			}
+			gameGroup.add(tag);
+		}
+		return craftMesh;
+	}
+
+	async function addToBoard(thing) {
+		const scale = Number(thing.scale) > 0 ? Number(thing.scale) : 1;
+
+		// Swap in your texture / material builder here (e.g., getTextureMaterial(thing.texture, thing.static))
+        const objTxt = await fetchSheetText(spreadsheetID(thing.obj));
+        const svgText = thing.texture ? await fetchSheetText(spreadsheetID(thing.texture)) : null;
+        const raster = svgText ? await svgToRaster(svgText, { width: 512, height: 512 }) : null;
+        const material = getTextureMaterial(raster);
+    	const loader = new OBJLoader(); // or new OBJLoader() if using ES module imports
+
+	    const objGroup = loader.parse(objTxt);
+	    objGroup.scale.setScalar(scale);
+
+    	objGroup.traverse((child) => {
+	    	if (child.isMesh) {
+		    	child.material = material;
+			    if (!child.geometry.attributes.normal) {
+				    child.geometry.computeVertexNormals();
+			    }
+		    }
+    	});
+    	
+    	if (thing.quaternion ) {
+    	    objGroup.quaternion.set( thing.quaternion[1], thing.quaternion[2], thing.quaternion[3], thing.quaternion[0] ).normalize();
+    	}
+	
+		if (Array.isArray(thing.pos)) {
+			const [x = 0, yOrZ = 0, z = null] = thing.pos;
+			if (z === null || z === undefined) {
+				objGroup.position.set(Number(x), 0, Number(yOrZ));
+			} else {
+				objGroup.position.set(Number(x), Number(yOrZ), Number(z));
+			}
+		}
+		gameGroup.add(objGroup);
+		if( thing.tag ) {
+			const [x = 0, yOrZ = 0, z = null] = thing.pos;
+		    const tag = createTag( thing.tag, {worldHeight: scale * 2} );
+			if (z === null) {
+				tag.position.set(x, scale, yOrZ);
+			} else {
+				tag.position.set(x, yOrZ + scale, z);
+			}
+			gameGroup.add(tag);
+		}
+		return objGroup;
+	}
+
+	async function addBallToBoard(thing) {
+		const scale = Number(thing.scale) > 0 ? Number(thing.scale) : 1;
+		const forwardDir = forwardAxisToVector(thing.forward);
+
+		const radius = scale;
+		const geometry = new THREE.SphereGeometry(radius/2, 12, 10);
+
+		// Swap in your texture / material builder here (e.g., getTextureMaterial(thing.texture, thing.static))
+        const svgText = thing.texture ? await fetchSheetText(spreadsheetID(thing.texture)) : null;
+        const raster = svgText ? await svgToRaster(svgText, { width: 512, height: 512 }) : null;
+        const material = getTextureMaterial(raster);
+
+		const ballMesh = new THREE.Mesh(geometry, material);
+
+		if (Array.isArray(thing.pos)) {
+			const [x = 0, yOrZ = 0, z = null] = thing.pos;
+			if (z === null || z === undefined) {
+				ballMesh.position.set(Number(x), radius/2, Number(yOrZ));
+			} else {
+				ballMesh.position.set(Number(x), Number(yOrZ), Number(z));
+			}
+		}
+
+		gameGroup.add(ballMesh);
+		if( thing.tag ) {
+			const [x = 0, yOrZ = 0, z = null] = thing.pos;
+		    const tag = createTag( thing.tag, {worldHeight: radius * 2} );
+			if (z === null) {
+				tag.position.set(x, scale, yOrZ);
+			} else {
+				tag.position.set(x, yOrZ + scale, z);
+			}
+			gameGroup.add(tag);
+		}
+		return ballMesh;
+	}
+
+	async function addMissileToBoard(thing) {
+		const scale = Number(thing.scale) > 0 ? Number(thing.scale) : 1;
+		const forwardDir = forwardAxisToVector(thing.forward);
+
+		// Base cone: tip is at +Y (height/2), base is centered at -Y (-height/2)
+		const radius = 0.25 * scale;
+		const height = 1.0 * scale;
+		const geometry = new THREE.ConeGeometry(radius, height, 12);
+
+		// Align cone's +Y tip with the requested forward direction
+		const upAxis = new THREE.Vector3(0, 1, 0);
+		const alignQuat = new THREE.Quaternion().setFromUnitVectors(upAxis, forwardDir.normalize());
+		geometry.applyQuaternion(alignQuat);
+		if( thing.quaternion && thing.quaternion.length == 4 ) {
+			const rotateQuat = new THREE.Quaternion( thing.quaternion[1], thing.quaternion[2], thing.quaternion[3], thing.quaternion[0] ).normalize();
+			geometry.applyQuaternion(rotateQuat);
+		}
+
+		// Swap in your texture / material builder here (e.g., getTextureMaterial(thing.texture, thing.static))
+        const svgText = thing.texture ? await fetchSheetText(spreadsheetID(thing.texture)) : null;
+        const raster = svgText ? await svgToRaster(svgText, { width: 512, height: 512 }) : null;
+        const material = getTextureMaterial(raster);
+
+		const missileMesh = new THREE.Mesh(geometry, material);
+
+		if (Array.isArray(thing.pos)) {
+			const [x = 0, yOrZ = 0, z = null] = thing.pos;
+			if (z === null || z === undefined) {
+				missileMesh.position.set(Number(x), 0, Number(yOrZ));
+			} else {
+				missileMesh.position.set(Number(x), Number(yOrZ), Number(z));
+			}
+		}
+
+		gameGroup.add(missileMesh);
+		if( thing.tag ) {
+			const [x = 0, yOrZ = 0, z = null] = thing.pos;
+		    const tag = createTag( thing.tag, {worldHeight: scale * 2} );
+			if (z === null) {
+				tag.position.set(x, scale, yOrZ);
+			} else {
+				tag.position.set(x, yOrZ + scale, z);
+			}
+			gameGroup.add(tag);
+		}
+		return missileMesh;
+	}
+
+	function createTag(text, {
+		textColor = "#ffffff",
+		bgColor = "rgba(10, 15, 28, 0.0)",
+		fontSize = 48,
+		worldHeight = 2.0
+	} = {}) {
+		const canvas = document.createElement("canvas");
+		const ctx = canvas.getContext("2d");
+
+		ctx.font = `bold ${fontSize}px sans-serif`;
+		const padding = Math.ceil(fontSize * 0.4);
+		const textWidth = Math.ceil(ctx.measureText(text).width);
+
+		canvas.width = textWidth + padding * 2;
+		canvas.height = Math.ceil(fontSize * 1.3) + padding * 2;
+
+		// Redraw font after resizing canvas (resizing clears context state)
+		ctx.font = `bold ${fontSize}px sans-serif`;
+		ctx.textAlign = "center";
+		ctx.textBaseline = "middle";
+
+		if (bgColor) {
+			ctx.fillStyle = bgColor;
+			ctx.fillRect(0, 0, canvas.width, canvas.height);
+		}
+
+		ctx.fillStyle = textColor;
+		ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+
+		const texture = new THREE.CanvasTexture(canvas);
+		texture.colorSpace = THREE.SRGBColorSpace;
+
+		const material = new THREE.SpriteMaterial({
+			map: texture,
+			transparent: true,
+			depthTest: false // Optional: keep labels readable even if partially behind another mesh
+		});
+
+		const sprite = new THREE.Sprite(material);
+		const aspect = canvas.width / canvas.height;
+		sprite.scale.set(worldHeight * aspect, worldHeight, 1);
+
+		return sprite;
+	}
+
+	function addDensityToBoard(thing) {
+		const diameter = Number(thing.scale) || 10;
+		const radius = diameter / 2;
+		const count = Math.max(1, Math.round((Number(thing.density) || 1) * 100));
+
+		const positions = new Float32Array(count * 3);
+
+		for (let i = 0; i < count; i++) {
+			// Random point inside a sphere of given radius
+			const u = Math.random();
+			const v = Math.random();
+			const theta = u * 2.0 * Math.PI;
+			const phi = Math.acos(2.0 * v - 1.0);
+			const r = radius * Math.cbrt(Math.random()); // cbrt keeps distribution uniform in 3D volume
+
+			const sinPhi = Math.sin(phi);
+			positions[i * 3]		 = r * sinPhi * Math.cos(theta);
+			positions[i * 3 + 1] = r * Math.cos(phi);
+			positions[i * 3 + 2] = r * sinPhi * Math.sin(theta);
+		}
+
+		const geometry = new THREE.BufferGeometry();
+		geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+
+		const material = new THREE.PointsMaterial({
+			color: thing.color,
+			size: Math.max(0.2, diameter * 0.02),
+			sizeAttenuation: true
+		});
+
+		const points = new THREE.Points(geometry, material);
+
+		if (Array.isArray(thing.pos)) {
+			const [x = 0, yOrZ = 0, z = null] = thing.pos;
+			if (z === null) {
+				points.position.set(x, diameter/2, yOrZ);
+			} else {
+				points.position.set(x, yOrZ, z);
+			}
+		}
+
+		gameGroup.add(points);
+		if( thing.tag ) {
+			const [x = 0, yOrZ = 0, z = null] = thing.pos;
+		    const tag = createTag( thing.tag, {worldHeight: diameter * 2} );
+			if (z === null) {
+				tag.position.set(x, diameter, yOrZ);
+			} else {
+				tag.position.set(x, yOrZ + diameter, z);
+			}
+			gameGroup.add(tag);
+		}
+	}
+
+	function normalizeStringPoint(pt, thickness) {
+		if (!Array.isArray(pt)) return null;
+		if (pt.length >= 3) {
+			return new THREE.Vector3(Number(pt[0]), Number(pt[1]), Number(pt[2]));
+		}
+		if (pt.length === 2) {
+			return new THREE.Vector3(Number(pt[0]), thickness / 2, Number(pt[1]));
+		}
+		return null;
+	}
+
+	function addStringToBoard(thing) {
+		const thickness = Number(thing.thickness);
+		if (!Array.isArray(thing.sequence) || thing.sequence.length < 2 || !(thickness > 0)) {
+			return;
+		}
+
+		const points = thing.sequence
+			.map((pt) => normalizeStringPoint(pt, thickness))
+			.filter(Boolean);
+
+		if (points.length < 2) return;
+
+		const stringGroup = new THREE.Group();
+		const radius = thickness / 2;
+		const material = new THREE.MeshStandardMaterial({
+			color: thing.color,
+			roughness: 0.6,
+			metalness: 0.1
+		});
+
+		const upAxis = new THREE.Vector3(0, 1, 0); // CylinderGeometry is aligned along +Y by default
+
+
+		for (let i = 0; i < points.length - 1; i++) {
+			const start = points[i];
+			const end = points[i + 1];
+			const delta = new THREE.Vector3().subVectors(end, start);
+			const length = delta.length();
+
+			if (length === 0) continue;
+
+			// CylinderGeometry height = segment length, radiusTop = radiusBottom = thickness / 2
+			const geometry = new THREE.CylinderGeometry(radius, radius, length, 8);
+			const segmentMesh = new THREE.Mesh(geometry, material);
+
+			// Position at the midpoint between start and end
+			segmentMesh.position.addVectors(start, end).multiplyScalar(0.5);
+
+			// Orient the cylinder's +Y axis along the segment direction
+			segmentMesh.quaternion.setFromUnitVectors(upAxis, delta.normalize());
+
+			stringGroup.add(segmentMesh);
+		}
+
+		gameGroup.add(stringGroup);
+	}
+	
+	async function svgToRaster(text, {
+		width = 512,
+		height = 512,
+		timeoutMs = 5000
+	} = {}) {
+		if (typeof text !== "string" || text.trim() === "") {
+			throw new Error("svgToRaster: expected non-empty SVG text");
+		}
+
+		let svgMarkup = text.trim();
+
+		// Ensure <svg> has xmlns
+		if (!/<svg\b[^>]*\bxmlns=/.test(svgMarkup)) {
+			svgMarkup = svgMarkup.replace(/<svg\b/, '<svg xmlns="http://www.w3.org/2000/svg"');
+		}
+
+		// Ensure <svg> has explicit width & height attributes so Image sizing never stalls
+		svgMarkup = svgMarkup.replace(/<svg\b([^>]*)>/, (match, attrs) => {
+			let nextAttrs = attrs;
+			if (!/\bwidth=/.test(nextAttrs)) {
+				nextAttrs += ` width="${width}"`;
+			}
+			if (!/\bheight=/.test(nextAttrs)) {
+				nextAttrs += ` height="${height}"`;
+			}
+			return `<svg${nextAttrs}>`;
+		});
+
+		const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
+
+		const img = await new Promise((resolve, reject) => {
+			const image = new Image();
+			let settled = false;
+
+			const timer = setTimeout(() => {
+				if (!settled) {
+					settled = true;
+					image.src = "";
+					reject(new Error("svgToRaster: timed out loading SVG image"));
+				}
+			}, timeoutMs);
+
+			image.onload = () => {
+				if (!settled) {
+					settled = true;
+					clearTimeout(timer);
+					resolve(image);
+				}
+			};
+
+			image.onerror = (err) => {
+				if (!settled) {
+					settled = true;
+					clearTimeout(timer);
+					reject(new Error("svgToRaster: failed to decode SVG markup", { cause: err }));
+				}
+			};
+
+			image.src = dataUrl;
+		});
+
+		const canvas = document.createElement("canvas");
+		canvas.width = width;
+		canvas.height = height;
+
+		const context = canvas.getContext("2d");
+		context.clearRect(0, 0, width, height);
+		context.drawImage(img, 0, 0, width, height);
+
+		return {
+			canvas,
+			context,
+			width,
+			height,
+			dispose() {
+				canvas.width = 0;
+				canvas.height = 0;
+			}
+		};
+	}
+	
+	function createPewterMaterial() {
+		return new THREE.MeshStandardMaterial({
+			color: 0x9aa3ad,		 // Cool metallic pewter tone
+			metalness: 0.72,		// Gives it a genuine metallic sheen
+			roughness: 0.36,		// Slightly brushed/cast pewter finish
+			envMapIntensity: 1.0
+		});
+	}
+
+	function getTextureMaterial(raster) {
+		if (!raster || typeof raster !== "object") {
+			return createPewterMaterial();
+		}
+
+		let texture = null;
+
+		// Prefer an existing THREE.Texture / THREE.CanvasTexture if provided
+		if (raster.texture && raster.texture.isTexture) {
+			texture = raster.texture;
+			texture.colorSpace = THREE.SRGBColorSpace;
+			texture.needsUpdate = true;
+		} else if (
+			raster.canvas &&
+			typeof HTMLCanvasElement !== "undefined" &&
+			raster.canvas instanceof HTMLCanvasElement &&
+			raster.canvas.width > 0 &&
+			raster.canvas.height > 0
+		) {
+			// Otherwise wrap a valid HTMLCanvasElement in a CanvasTexture
+			texture = new THREE.CanvasTexture(raster.canvas);
+			texture.colorSpace = THREE.SRGBColorSpace;
+			texture.needsUpdate = true;
+		}
+
+		if (!texture) {
+			return createPewterMaterial();
+		}
+
+		// Guard against broken/empty image sources inside the texture
+		const img = texture.image;
+		if (!img) {
+			return createPewterMaterial();
+		}
+
+		const width = img.videoWidth || img.naturalWidth || img.width || 0;
+		const height = img.videoHeight || img.naturalHeight || img.height || 0;
+		if (width <= 0 || height <= 0) {
+			return createPewterMaterial();
+		}
+
+		return new THREE.MeshStandardMaterial({
+			map: texture,
+			roughness: 0.5,
+			metalness: 0.2,
+			transparent: true,
+			alphaTest: 0.01 // Keeps transparent SVG cutouts clean without blocking background depth
+		});
+	}
+	
+    const boardGroup = new THREE.Group();
+    const gameGroup = new THREE.Group();
+    camera = new THREE.PerspectiveCamera(
+        60, 
+        window.innerWidth / window.innerHeight, 
+        0.1, 
+        10000
+    );
+    function start3D() {
+
+        // 1. Initialize Scene, Camera, and Renderer
+        const scene = new THREE.Scene();
+        
+        camera.position.set(0, 15, 30);
+
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.body.appendChild(renderer.domElement);
+
+        // 2. Load sky.jpg as an Equirectangular Skybox
+        const textureLoader = new THREE.TextureLoader();
+        textureLoader.load(
+            'sky.jpg',
+            (texture) => {
+                // Tell Three.js this is a 360-degree panoramic environment map
+                texture.mapping = THREE.EquirectangularReflectionMapping;
+                texture.colorSpace = THREE.SRGBColorSpace;
+                scene.background = texture;
+                scene.backgroundIntensity = 0.15;
+            },
+            undefined,
+            (error) => {
+                console.error('Could not load sky.jpg. Ensure you are running a local web server and sky.jpg is in the same folder.', error);
+            }
+        );
+
+        // 3. Add Camera Controls (Click & drag to orbit, scroll to zoom, right-click to pan)
+        controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+
+        // 4. Add Reference Objects and groups (so you can see movement against the skybox)
+        scene.add(boardGroup);
+        scene.add(gameGroup);
+        if( yzHelper ) {
+            const gridHelperZY = new THREE.GridHelper(500, 500, 0xff4444, 0x222222);
+            gridHelperZY.material.transparent = true;
+            gridHelperZY.material.opacity = 0.5;
+            boardGroup.add(gridHelperZY);
+        }
+        if( xyHelper ) {
+            const gridHelperXY = new THREE.GridHelper(500, 500, 0xff4444, 0x222222);
+            gridHelperXY.rotation.x = Math.PI / 2;
+            gridHelperXY.material.transparent = true;
+            gridHelperXY.material.opacity = 0.5;
+            boardGroup.add(gridHelperXY);
+        }
+        if( xzHelper ) {
+            const gridHelperXZ = new THREE.GridHelper(500, 500, 0xff4444, 0x222222);
+            gridHelperXZ.rotation.z = Math.PI / 2;
+            gridHelperXZ.material.transparent = true;
+            gridHelperXZ.material.opacity = 0.5;
+            boardGroup.add(gridHelperXZ);
+        }
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+        boardGroup.add( ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+        dirLight.position.set(50, 100, 75);
+        boardGroup.add( dirLight );
+
+        //const testGeometry = new THREE.BoxGeometry(2, 2, 2);
+        //const testMaterial = new THREE.MeshBasicMaterial({ color: 0x00ffcc, wireframe: true });
+        //const referenceMarker = new THREE.Mesh(testGeometry, testMaterial);
+        //scene.add(referenceMarker);
+
+        // 5. Handle Window Resizing
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            if(viewEffect?.setSize) viewEffect.setSize(window.innerWidth, window.innerHeight);
+        });
+        
+        // 6. Main Render Loop
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            // Asynchonous update board.
+            //asyncUpdateBoard();
+
+            controls.update();
+            if( viewEffect ) {
+                viewEffect.render(scene, camera);
+            } else {
+                renderer.render(scene, camera);
+            }
+            
+            if(document.activeElement !== document.getElementById("cameraX") ) document.getElementById("cameraX").value = camera.position.x;
+            if(document.activeElement !== document.getElementById("cameraY") ) document.getElementById("cameraY").value = camera.position.y;
+            if(document.activeElement !== document.getElementById("cameraZ") ) document.getElementById("cameraZ").value = camera.position.z;
+        }
+
+        animate();
+    }
+    
+    async function asyncUpdateBoard() {
+        masterSheet = await fetchSheetJSON( masterID );
+        if( masterSheet.sig != masterSig ) {
+            updateBoard();
+            masterSig = masterSheet.sig;
+        }
+        setTimeout( asyncUpdateBoard, 2000 );
+    }
+    
+    function promptURL() {
+        let gameBoard = spreadsheetID( prompt("Enter a URL for a valid Google Sheet to serve as the master gameboard.") );
+        let currentURL = window.location.href.replace( /\?.*$/, "" );
+        if( !gameBoard || !gameBoard[0] ) {
+            return propmtURL();
+        }
+        window.location.href = currentURL + "?id=" + gameBoard[0] + "&gid=" + gameBoard[1];
+    }
+    
+    let xyHelper = false;
+    let xzHelper = false;
+    let yzHelper = false;
+
+    const urlParams = new URLSearchParams(window.location.search);
+    if( urlParams.get('id') === null || urlParams.get('gid') === null ) { promptURL();
+    }
+    xyHelper = urlParams.get("xy") == "true";
+    xzHelper = urlParams.get("xz") == "true";
+    yzHelper = urlParams.get("yz") == "true";
+    let masterID = [urlParams.get('id'),urlParams.get('gid')];
+    let masterSheet = await fetchSheetJSON( masterID );
+    let masterSig = masterSheet.sig;
+    if( masterSig ) {
+        console.log( masterSheet );
+        start3D();
+        updateBoard();
+        setTimeout( asyncUpdateBoard, 2000 );
+    } else {
+        promptURL();
+    }
+    
+    window.setViewEffect = function (v) {
+        viewEffect?.dispose?.();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        if( v == "mono" ) {
+          viewEffect = null;
+        }
+        if( v == "stereo" ) {
+          viewEffect = new StereoEffect(renderer);
+          viewEffect.setEyeSeparation(0.064);
+        }
+        if( v == "anaglyph" ) {
+          viewEffect = new AnaglyphEffect(renderer);
+          viewEffect.setEyeSeparation(0.064);
+        }
+        if( v == "ghost" ) {
+          viewEffect = new PeppersGhostEffect(renderer);
+          viewEffect.setSize(window.innerWidth, window.innerHeight);
+          viewEffect.cameraDistance = 15;
+          viewEffect.reflectFromAbove = false;
+        }
+    }
+    
+    </script>
+    <p style="color: white;">Camera Position: <input onpaste="pasteXYZ(event)" type="number" id="cameraX" style="width: 5em;" onchange="camera.position.x = this.value"/>    <input onpaste="pasteXYZ(event)" type="number" id="cameraY" style="width: 5em;" onchange="camera.position.y = this.value"/>    <input onpaste="pasteXYZ(event)" type="number" id="cameraZ" style="width: 5em;" onchange="camera.position.z = this.value"/>
+        <select id="view" onchange="setViewEffect(this.value)">
+            <option value="mono">Mono</option>
+            <option value="stereo">Stereo</option>
+            <option value="anaglyph">Anaglyph</option>
+            <option value="ghost">Pyramid</option>
+        </select>
+        <button id="fullscreenBtn">Full Screen</button>
+    </p>
+</body>
+<script>
+const fullscreenBtn = document.getElementById('fullscreenBtn');
+
+async function toggleFullscreen() {
+  if (!document.fullscreenElement) {
+    await renderer.domElement.requestFullscreen();
+  } else {
+    await renderer.domElement.exitFullscreen();
+  }
+}
+
+fullscreenBtn?.addEventListener('click', () => {
+  toggleFullscreen().catch((err) => console.error('Fullscreen failed:', err));
+});
+
+document.addEventListener('fullscreenchange', () => {
+  const isFull = Boolean(renderer.domElement.fullscreenElement);
+  if (fullscreenBtn) {
+    fullscreenBtn.textContent = isFull ? 'Exit Fullscreen' : 'Fullscreen';
+  }
+  // Keep effect viewports/scissors synced if an active effect uses setSize
+  if (viewEffect?.setSize) {
+    viewEffect.setSize(window.innerWidth, window.innerHeight);
+  }
+});
+</script>
+</html>
