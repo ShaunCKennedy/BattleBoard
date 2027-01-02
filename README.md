@@ -90,3 +90,9 @@ obj
 - quaternion: [`<num>` `<num>` `<num>` `<num>`]
 
 If you copy and paste three numbers from your spreadsheet into the camera location, the camera will look down on that location and center its rotation there.
+
+The system uses Sheets for everything. When you point to a sheet for a model, it is the text out of an OBJ 3D model file. When you point to a texture, it is the text of an SVG file that will map to the skin of the OBJ file.
+
+obj2svg.html was an accident. I know that normally SVGs are not used to make textures, but I did a Google search to see if any existed. The helpful search AI asked for more information, and I told it what I had, and it said something like, "No, nothing like that exists, but you could make one. It would look just like this:" and spit out obj2svg.html
+
+obj2svg.html seems to work, and I have found it very helpful. Let your own conscience be your guide on what you do with it. It's going to be a while before I get around to making something different. (Better?) And if you don't care, I'm not going to make you write one when I know that one already exists. But if you've got any hesitation about using a simple HTML JavaScript made by an overly helpful and eager to please AI chat bot, I'm not going to pretend that you are wrong.
